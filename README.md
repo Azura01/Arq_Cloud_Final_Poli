@@ -27,6 +27,8 @@ Cliente ──HTTPS──► LB global + Cloud Armor ──► API Gateway (us-c
                           Firestore academico-eventos-mr (nam5, PITR, backups)
 ```
 
+![Arquitectura final](docs/diagramas/arquitectura-final.png)
+
 ## Estructura
 
 | Ruta | Contenido |
@@ -55,6 +57,8 @@ seguridad┘                                              (canary 100)          
 * **Build:** dos builds desde cero con digest idéntico; la imagen publicada debe tener el mismo digest.
 * **IaC:** `fmt`, `validate`, `terraform test`, tflint, Checkov, `conftest verify`; en el despliegue, Conftest sobre el plan real.
 * **Despliegue:** autenticación sin llaves (WIF), `terraform apply`, canary con rollback por métricas, E2E, k6 (dev) y verificación de mínimo privilegio.
+
+![Canary](docs/diagramas/canary.png)
 
 ## Ejecución local
 
