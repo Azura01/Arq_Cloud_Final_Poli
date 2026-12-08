@@ -1,26 +1,38 @@
 locals {
-  name = "${var.project}-${var.environment}"
+  # prod conserva los nombres de la Entrega 2; dev agrega el sufijo -dev.
+  sufijo = var.environment == "prod" ? "" : "-dev"
 
-  tags = {
-    Project     = var.project
-    Environment = var.environment
-    ManagedBy   = "terraform"
-    Repository  = var.repository
-    CostCenter  = "arquitectura-cloud"
+  regiones = var.enable_secondary_region ? [var.region, var.secondary_region] : [var.region]
+
+  labels = {
+    proyecto    = "plataforma-apis-financieras"
+    componente  = "flujo-eventos"
+    entorno     = var.environment
+    gestionado  = "terraform"
+    repositorio = "arq-cloud-final-poli"
+  }
+
+  nombres = {
+    api       = "academico-api${local.sufijo}"
+    funcion   = "academico-funcion${local.sufijo}"
+    topic     = "academico-eventos-financieros${local.sufijo}"
+    dlq       = "academico-eventos-dlq${local.sufijo}"
+    firestore = "academico-eventos-mr${local.sufijo}"
+    gateway   = "academico-gateway${local.sufijo}"
+    api_gw    = "academico-finanzas${local.sufijo}"
   }
 }
 
-provider "aws" {
-  region = var.region
-  default_tags { tags = local.tags }
+provider "google" {
+  project        = var.project_id
+  region         = var.region
+  default_labels = local.labels
 }
 
-# Región secundaria (DR) para la réplica de la tabla global y su llave KMS.
-provider "aws" {
-  alias  = "dr"
-  region = var.dr_region
-  default_tags { tags = local.tags }
+provider "google-beta" {
+  project        = var.project_id
+  region         = var.region
+  default_labels = local.labels
 }
 
-data "aws_caller_identity" "current" {}
-data "aws_partition" "current" {}
+data "google_project" "this" {}

@@ -1,7 +1,7 @@
-variable "project" {
-  description = "Nombre corto del proyecto (prefijo de recursos)."
+variable "project_id" {
+  description = "Proyecto GCP de la plataforma (Entregas 1 y 2)."
   type        = string
-  default     = "orders"
+  default     = "transglobal-gcp-pr"
 }
 
 variable "environment" {
@@ -13,98 +13,115 @@ variable "environment" {
   }
 }
 
-variable "repository" {
-  description = "Repositorio fuente (trazabilidad en tags)."
-  type        = string
-  default     = "Azura01/Arq_Cloud_Final_Poli"
-}
-
 variable "region" {
-  description = "Región primaria."
+  description = "Región primaria (la de las Entregas 1 y 2)."
   type        = string
-  default     = "us-east-1"
+  default     = "us-central1"
 }
 
-variable "dr_region" {
-  description = "Región secundaria para recuperación ante desastres."
+variable "secondary_region" {
+  description = "Región secundaria para alta disponibilidad multirregión."
   type        = string
-  default     = "us-west-2"
+  default     = "us-east1"
 }
 
-variable "enable_dr_replica" {
-  description = "Crea réplica de DynamoDB Global Table en la región DR."
+variable "enable_secondary_region" {
+  description = "Despliega API, función y gateway también en la región secundaria."
   type        = bool
   default     = false
 }
 
-variable "lambda_package_path" {
-  description = "Ruta al ZIP reproducible generado por scripts/build.sh."
+variable "active_region" {
+  description = "Región que recibe los mensajes push de Pub/Sub (cambia en un failover)."
   type        = string
-  default     = "../dist/orders-api.zip"
+  default     = "us-central1"
 }
 
-variable "app_version" {
-  description = "Versión de la aplicación (git SHA) expuesta en el header X-App-Version."
+variable "firestore_location" {
+  description = "Ubicación de Firestore. nam5 = multirregión (us-central1 + us-east1, réplica síncrona)."
   type        = string
-  default     = "local"
+  default     = "nam5"
 }
 
-variable "lambda_memory_mb" {
-  type    = number
-  default = 512
+variable "api_image" {
+  description = "Imagen de la API por digest (la fija el pipeline). Solo se usa al crear el servicio."
+  type        = string
+  default     = "us-docker.pkg.dev/cloudrun/container/hello"
 }
 
-variable "reserved_concurrency" {
-  description = "Concurrencia reservada: tope de escalado que protege DynamoDB y la cuenta."
-  type        = number
-  default     = 100
+variable "funcion_image" {
+  description = "Imagen de la función por digest (la fija el pipeline). Solo se usa al crear el servicio."
+  type        = string
+  default     = "us-docker.pkg.dev/cloudrun/container/hello"
 }
 
-variable "provisioned_concurrency" {
-  description = "Mín/máx de concurrencia aprovisionada autoescalada (0 = desactivado)."
+variable "api_scaling" {
+  description = "Autoescalado de la API (Entrega 2: min 0, max 2, concurrencia 20)."
   type = object({
-    min = number
-    max = number
+    min         = number
+    max         = number
+    concurrency = number
   })
-  default = { min = 0, max = 0 }
+  default = { min = 0, max = 4, concurrency = 20 }
 }
 
-variable "deployment_config_name" {
-  description = "Estrategia de CodeDeploy (Canary/Linear/AllAtOnce)."
-  type        = string
-  default     = "CodeDeployDefault.LambdaCanary10Percent5Minutes"
-}
-
-variable "api_throttle" {
-  description = "Límite de tasa y ráfaga del stage de API Gateway."
+variable "funcion_scaling" {
+  description = "Autoescalado de la función (Entrega 2: max 3, concurrencia 1)."
   type = object({
-    rate_limit  = number
-    burst_limit = number
+    min         = number
+    max         = number
+    concurrency = number
   })
-  default = { rate_limit = 200, burst_limit = 400 }
+  default = { min = 0, max = 5, concurrency = 10 }
 }
 
-variable "log_retention_days" {
-  type    = number
-  default = 30
+variable "enable_global_lb" {
+  description = "Balanceador HTTPS global con Cloud Armor delante de los gateways regionales."
+  type        = bool
+  default     = false
 }
 
-variable "alarm_email" {
-  description = "Correo suscrito al tópico de alertas (vacío = sin suscripción)."
+variable "api_domain" {
+  description = "Dominio público del balanceador (certificado administrado)."
+  type        = string
+  default     = "api.transglobal.example.com"
+}
+
+variable "bq_dataset" {
+  description = "Dataset de BigQuery de la Entrega 1 (vacío = sin suscripción analítica)."
   type        = string
   default     = ""
 }
 
+variable "alert_email" {
+  description = "Correo para las alertas (vacío = sin canal)."
+  type        = string
+  default     = ""
+}
+
+variable "billing_account" {
+  description = "Cuenta de facturación para la alerta de presupuesto (vacío = sin presupuesto)."
+  type        = string
+  default     = ""
+}
+
+variable "monthly_budget_usd" {
+  type    = number
+  default = 50
+}
+
 variable "slo" {
-  description = "Objetivos de nivel de servicio."
+  description = "Objetivos de nivel de servicio (refinan los SLI iniciales de la Entrega 2)."
   type = object({
-    availability_target = number # p. ej. 0.999
-    latency_p95_ms      = number
-    latency_p99_ms      = number
+    availability   = number # proporción de solicitudes no 5xx
+    latency_p95_ms = number
+    latency_p99_ms = number
+    freshness_s    = number # antigüedad máxima del mensaje más viejo sin procesar
   })
   default = {
-    availability_target = 0.999
-    latency_p95_ms      = 300
-    latency_p99_ms      = 800
+    availability   = 0.999
+    latency_p95_ms = 300
+    latency_p99_ms = 1000
+    freshness_s    = 60
   }
 }

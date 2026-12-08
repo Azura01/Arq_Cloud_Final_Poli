@@ -2,13 +2,17 @@ terraform {
   required_version = ">= 1.6.0"
 
   required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 5.80"
+    google = {
+      source  = "hashicorp/google"
+      version = "~> 6.0"
+    }
+    google-beta = {
+      source  = "hashicorp/google-beta"
+      version = "~> 6.0"
     }
   }
 
-  # Configuración parcial: bucket/key/región se inyectan con -backend-config
-  # (ver envs/<env>.backend.hcl). Estado cifrado y con bloqueo en DynamoDB.
-  backend "s3" {}
+  # Estado remoto en GCS (bucket creado por infra/bootstrap). El prefijo por
+  # entorno se pasa con -backend-config (ver envs/<env>.backend.hcl).
+  backend "gcs" {}
 }

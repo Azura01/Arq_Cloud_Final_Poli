@@ -1,4 +1,5 @@
-# Workflow reutilizable: plan -> políticas -> apply -> canary -> smoke -> carga.
+# Flujo reutilizable: plan -> políticas -> apply -> imagen verificada ->
+# canary con rollback -> E2E -> carga (dev) -> mínimo privilegio en ejecución.
 name: deploy
 
 on:
@@ -10,51 +11,55 @@ on:
       apply:
         type: boolean
         default: false
-      load_test:
+      pasos:
+        description: Porcentajes del canary (separados por espacio)
+        type: string
+        default: "10 50 100"
+      ventana:
+        description: Minutos de observación por paso
+        type: number
+        default: 5
+      prueba_carga:
         type: boolean
         default: false
 
 permissions:
-  id-token: write
   contents: read
+  id-token: write
 
 env:
   TF_VERSION: "1.9.8"
   CONFTEST_VERSION: "0.56.0"
-  AWS_REGION: us-east-1
+  REGION: us-central1
 
 jobs:
   deploy:
-    name: ${{ inputs.apply && 'apply' || 'plan' }} ${{ inputs.environment }}
+    name: ${{ inputs.apply && 'deploy' || 'plan' }} ${{ inputs.environment }}
     runs-on: ubuntu-latest
-    # El environment 'prod' exige aprobación manual (required reviewers en GitHub)
-    # y el claim OIDC 'environment:<env>' es lo único que acepta la trust policy
-    # del rol de despliegue.
+    # El claim OIDC 'environment:<env>' es lo único que acepta el proveedor WIF
+    # (infra/bootstrap). 'prod' exige aprobación manual de un revisor.
     environment: ${{ inputs.environment }}
     concurrency:
       group: deploy-${{ inputs.environment }}
       cancel-in-progress: false
-    defaults:
-      run:
-        working-directory: infra
+    env:
+      SUFIJO: ${{ inputs.environment == 'prod' && '' || '-dev' }}
+      API_KEY: ${{ secrets.GATEWAY_API_KEY }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
         with:
-          name: lambda-package
-          path: dist
+          pattern: digest-*
+          merge-multiple: true
 
-      - name: Verificar integridad del artefacto (SHA-256)
-        working-directory: dist
-        run: sha256sum -c orders-api.zip.sha256
-
-      - name: Credenciales AWS temporales (OIDC, sin secretos)
-        uses: aws-actions/configure-aws-credentials@v4
+      - name: Credenciales temporales (Workload Identity Federation, sin llaves)
+        uses: google-github-actions/auth@v2
         with:
-          role-to-assume: ${{ inputs.apply && vars.AWS_DEPLOY_ROLE_ARN || vars.AWS_PLAN_ROLE_ARN }}
-          role-session-name: gha-${{ inputs.environment }}-${{ github.run_id }}
-          aws-region: ${{ env.AWS_REGION }}
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ inputs.apply && vars.GCP_DEPLOY_SA || vars.GCP_PLAN_SA }}
+
+      - uses: google-github-actions/setup-gcloud@v2
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -62,90 +67,103 @@ jobs:
           terraform_wrapper: false
 
       - name: terraform init
+        working-directory: infra
         run: >
           terraform init -input=false
           -backend-config=envs/${{ inputs.environment }}.backend.hcl
-          -backend-config=bucket=orders-tfstate-${{ vars.AWS_ACCOUNT_ID }}
+          -backend-config=bucket=${{ vars.GCP_TFSTATE_BUCKET }}
 
       - name: terraform plan
+        working-directory: infra
         run: |
           terraform plan -input=false -lock-timeout=5m -out=tfplan \
             -var-file=envs/${{ inputs.environment }}.tfvars \
-            -var app_version=${GITHUB_SHA::7} \
-            -var lambda_package_path=../dist/orders-api.zip \
-            -var alarm_email=${{ vars.ALARM_EMAIL }}
+            -var alert_email=${{ vars.ALERT_EMAIL }} \
+            -var bq_dataset=${{ vars.BQ_DATASET_ENTREGA1 }}
           terraform show -json tfplan > plan.json
           terraform show -no-color tfplan > plan.txt
 
       - name: Políticas como código sobre el plan (OPA/Conftest)
+        working-directory: infra
         run: |
           curl -sSL https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz | tar xz conftest
-          ./conftest test plan.json -p ../policies --all-namespaces
-
-      - name: Mínimo privilegio validado (IAM Access Analyzer)
-        run: |
-          pip install --quiet boto3
-          python ../scripts/validate_iam.py plan.json
+          ./conftest test plan.json -p ../policies
 
       - uses: actions/upload-artifact@v4
         with:
           name: plan-${{ inputs.environment }}
-          path: |
-            infra/plan.txt
-            infra/plan.json
+          path: infra/plan.txt
 
       - name: terraform apply
         if: inputs.apply
+        working-directory: infra
         run: terraform apply -input=false -lock-timeout=5m tfplan
 
       - name: Leer outputs
         if: inputs.apply
         id: out
+        working-directory: infra
         run: |
-          {
-            echo "api_url=$(terraform output -raw api_url)"
-            echo "fn=$(terraform output -raw lambda_function_name)"
-            echo "alias=$(terraform output -raw lambda_alias)"
-            echo "version=$(terraform output -raw lambda_published_version)"
-            echo "app=$(terraform output -raw codedeploy_app)"
-            echo "group=$(terraform output -raw codedeploy_group)"
-            echo "hook=$(terraform output -raw pre_traffic_hook_arn)"
-          } >> "$GITHUB_OUTPUT"
+          echo "registro=$(terraform output -raw artifact_registry)" >> "$GITHUB_OUTPUT"
+          echo "regiones=$(terraform output -json servicios | jq -r '.regiones | join(" ")')" >> "$GITHUB_OUTPUT"
+          echo "gateway=$(terraform output -json gateway_hosts | jq -r '.["${{ env.REGION }}"]')" >> "$GITHUB_OUTPUT"
+          echo "api_url=$(terraform output -json api_urls | jq -r '.["${{ env.REGION }}"]')" >> "$GITHUB_OUTPUT"
 
-      - name: Release progresivo con CodeDeploy (canary + rollback automático)
+      - uses: docker/setup-buildx-action@v3
         if: inputs.apply
-        run: >
-          ../scripts/deploy_canary.sh
-          "${{ steps.out.outputs.fn }}" "${{ steps.out.outputs.alias }}"
-          "${{ steps.out.outputs.version }}" "${{ steps.out.outputs.app }}"
-          "${{ steps.out.outputs.group }}" "${{ steps.out.outputs.hook }}"
 
-      - name: Smoke test
+      - name: "Publicar imágenes (mismo digest verificado en CI, build once)"
         if: inputs.apply
-        run: ../scripts/smoke_test.sh "${{ steps.out.outputs.api_url }}"
+        run: |
+          gcloud auth configure-docker ${REGION}-docker.pkg.dev --quiet
+          for c in api funcion; do
+            scripts/build_reproducible.sh $c "${{ steps.out.outputs.registro }}/$c:${GITHUB_SHA::12}"
+            ESPERADO=$(cat digest-$c.txt)
+            PUBLICADO=$(grep "^digest_$c=" "$GITHUB_OUTPUT" | tail -1 | cut -d= -f2)
+            test "$ESPERADO" = "$PUBLICADO" || { echo "::error::$c: digest publicado $PUBLICADO != verificado $ESPERADO"; exit 1; }
+            echo "IMG_$c=${{ steps.out.outputs.registro }}/$c@$ESPERADO" >> "$GITHUB_ENV"
+          done
+
+      - name: Release canary con rollback automático
+        if: inputs.apply
+        run: |
+          pip install --quiet google-cloud-monitoring==2.*
+          for region in ${{ steps.out.outputs.regiones }}; do
+            python scripts/canary.py --project ${{ vars.GCP_PROJECT_ID }} --region $region \
+              --service academico-api${SUFIJO} --image "$IMG_api" --version ${GITHUB_SHA::12} \
+              --pasos ${{ inputs.pasos }} --ventana ${{ inputs.ventana }}
+            python scripts/canary.py --project ${{ vars.GCP_PROJECT_ID }} --region $region \
+              --service academico-funcion${SUFIJO} --image "$IMG_funcion" --version ${GITHUB_SHA::12} \
+              --pasos ${{ inputs.pasos }} --ventana ${{ inputs.ventana }} --omitir-salud
+          done
+
+      - name: Prueba de extremo a extremo (202, 400, 401, 403)
+        if: inputs.apply && env.API_KEY != ''
+        env:
+          GATEWAY_URL: ${{ steps.out.outputs.gateway }}
+          API_URL: ${{ steps.out.outputs.api_url }}
+        run: scripts/prueba_e2e.sh
 
       - uses: grafana/setup-k6-action@v1
-        if: inputs.apply && inputs.load_test
+        if: inputs.apply && inputs.prueba_carga && env.API_KEY != ''
 
-      - name: Prueba de carga contra SLO (p95/p99, error rate)
-        if: inputs.apply && inputs.load_test
-        working-directory: .
-        run: k6 run -e BASE_URL=${{ steps.out.outputs.api_url }} --summary-export=k6-summary.json load/k6-slo.js
+      - name: Prueba de carga contra los SLO (p95/p99, disponibilidad)
+        if: inputs.apply && inputs.prueba_carga && env.API_KEY != ''
+        run: k6 run -e GATEWAY_URL=${{ steps.out.outputs.gateway }} -e API_KEY="$API_KEY" --summary-export=k6.json load/k6-slo.js
 
-      - uses: actions/upload-artifact@v4
-        if: always() && inputs.load_test
-        with:
-          name: k6-summary-${{ inputs.environment }}
-          path: k6-summary.json
-          if-no-files-found: ignore
+      - name: Mínimo privilegio validado en el proyecto real
+        if: inputs.apply
+        run: python scripts/validar_iam.py --project ${{ vars.GCP_PROJECT_ID }} --sufijo "${SUFIJO}" --regiones ${{ steps.out.outputs.regiones }}
 
-      - name: Resumen del despliegue
+      - name: Resumen
         if: inputs.apply
         run: |
           {
             echo "### Despliegue ${{ inputs.environment }} ✅"
             echo "| Campo | Valor |"; echo "|---|---|"
-            echo "| API | ${{ steps.out.outputs.api_url }} |"
-            echo "| Versión Lambda | ${{ steps.out.outputs.version }} |"
-            echo "| Commit | ${GITHUB_SHA::7} |"
+            echo "| Gateway | ${{ steps.out.outputs.gateway }} |"
+            echo "| Regiones | ${{ steps.out.outputs.regiones }} |"
+            echo "| Imagen API | $IMG_api |"
+            echo "| Imagen función | $IMG_funcion |"
+            echo "| Canary | ${{ inputs.pasos }} % (ventana ${{ inputs.ventana }} min) |"
           } >> "$GITHUB_STEP_SUMMARY"

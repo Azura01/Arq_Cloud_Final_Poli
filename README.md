@@ -1,75 +1,76 @@
-# Orders API: automatización, despliegue continuo, escalabilidad y resiliencia en AWS
+# Plataforma de eventos financieros en GCP — Entrega final
 
-Proyecto integrador de Arquitectura Cloud. Es una API serverless de pedidos con:
+Proyecto integrador de **Construcción de Software con Tecnología Cloud**
+(Maestría en Arquitectura de Software, Politécnico Grancolombiano).
 
-| Capacidad | Implementación |
+Consolida las entregas anteriores sobre el proyecto `transglobal-gcp-pr`:
+
+| Entrega | Aporte |
 |---|---|
-| **Pipeline-as-code** | GitHub Actions ([ci-cd.yml](.github/workflows/ci-cd.yml) + workflow reutilizable [deploy.yml](.github/workflows/deploy.yml)) |
-| **Build reproducible** | [scripts/build.sh](scripts/build.sh): lockfile con hashes, `SOURCE_DATE_EPOCH`, ZIP determinista; el pipeline construye dos veces y compara el SHA-256 |
-| **Validaciones automáticas** | ruff, bandit, pytest (cobertura ≥ 85 %), pip-audit, gitleaks, Trivy, `terraform fmt/validate/test`, tflint, Checkov, OPA/Conftest, IAM Access Analyzer, smoke test, k6 |
-| **Estrategia de release** | **Canary** con AWS CodeDeploy: 10 % durante 5 min, hook de pre-tráfico y rollback automático por 4 alarmas |
-| **Escalabilidad / HA** | Lambda (concurrencia reservada + aprovisionada autoescalada), DynamoDB on-demand Multi-AZ + Global Table multi-región + PITR, WAF y throttling |
-| **Observabilidad** | SLO 99,9 %, latencia p95 < 300 ms y p99 < 800 ms, alarmas de burn rate multiventana, X-Ray extremo a extremo, logs JSON con correlation id, dashboard |
-| **DevSecOps** | OIDC (sin llaves), permissions boundary, mínimo privilegio validado, KMS CMK, Secrets Manager, políticas como código |
+| 1 | Arquitectura base en GCP: Load Balancer + Cloud Armor, Cloud Run de consulta, Cloud SQL, BigQuery, ambientes separados. |
+| 2 | Flujo serverless orientado a eventos: API Gateway → Cloud Run → Pub/Sub → función idempotente → Firestore, con DLQ. |
+| **Final** | Todo como código (Terraform), CI/CD con build reproducible, **canary 10/50/100 con rollback automático**, multirregión, SLO como código y DevSecOps. |
 
-## Arquitectura
-
-```mermaid
-flowchart LR
-  U[Clientes] -->|HTTPS| WAF[AWS WAF]
-  WAF --> APIGW[API Gateway REST + X-Ray]
-  APIGW -->|alias live| L[Lambda orders-api]
-  L --> DDB[(DynamoDB Global Table)]
-  L --> SM[Secrets Manager]
-  CD[CodeDeploy canary] -.-> L
-  CW[CloudWatch alarmas SLO] -.rollback.-> CD
-  DDB <-->|réplica| DDB2[(us-west-2)]
 ```
-
-Los diagramas completos están en [docs/diagrams/](docs/diagrams/).
+Cliente ──HTTPS──► LB global + Cloud Armor ──► API Gateway (us-central1 | us-east1)
+                                                   │ OIDC
+                                                   ▼
+                                     Cloud Run academico-api (min 1, max 10)
+                                                   │ publica
+                                                   ▼
+                     Pub/Sub academico-eventos-financieros ──► BigQuery (Entrega 1)
+                                                   │ push OIDC, reintento 10–60 s
+                                                   ▼
+                    Cloud Run academico-funcion (INTERNAL_ONLY) ── tras 5 intentos ──► DLQ
+                                                   │ create() por event_id + HMAC
+                                                   ▼
+                          Firestore academico-eventos-mr (nam5, PITR, backups)
+```
 
 ## Estructura
 
+| Ruta | Contenido |
+|---|---|
+| `api/`, `funcion/` | Código (Python 3.12), Dockerfile reproducible y `requirements.lock` con hashes. |
+| `gateway/openapi.yaml` | Contrato del API Gateway (API key, cuota 600/min, backend OIDC). |
+| `infra/` | Terraform del servicio: Cloud Run multirregión, Pub/Sub + DLQ, Firestore, IAM, LB + Cloud Armor, SLO y alertas. |
+| `infra/bootstrap/` | Estado remoto (GCS) y Workload Identity Federation para GitHub Actions. |
+| `infra/tests/` | `terraform test` con proveedores simulados (5 escenarios de arquitectura). |
+| `policies/` | Políticas como código (OPA/Rego) y sus pruebas. |
+| `scripts/` | `canary.py`, `build_reproducible.sh`, `validar_iam.py`, `prueba_e2e.sh`, `prueba_local.py`. |
+| `load/k6-slo.js` | Prueba de carga con umbrales = SLO (p95 < 300 ms, p99 < 1 s). |
+| `.github/workflows/` | Pipeline `ci-cd.yml` y despliegue reutilizable `deploy.yml`. |
+| `docs/runbooks/` | Procedimientos operativos: rollback, failover regional, migración de Firestore. |
+
+## Pipeline
+
 ```
-app/                 Código Lambda (Python 3.12) y pruebas
-  src/orders/        handler.py, models.py, repository.py, pre_traffic_hook.py
-  requirements.lock  Dependencias transitivas con hash SHA-256
-infra/               Terraform del servicio (un estado por entorno)
-  envs/              dev/prod .tfvars y backend
-  tests/             terraform test (mock provider)
-  bootstrap/         Estado remoto, OIDC de GitHub, roles y permissions boundary
-policies/            OPA/Rego (Conftest) con pruebas unitarias
-scripts/             build reproducible, despliegue canary, smoke test, validación IAM
-load/                Prueba de carga k6 con umbrales de SLO
-.github/workflows/   Pipeline CI/CD
+calidad ─┐
+         ├─► build reproducible (api, funcion) ─► IaC ─► deploy DEV ─► [aprobación] ─► deploy PROD
+seguridad┘                                              (canary 100)                 (canary 10/50/100)
 ```
 
-## Ejecución local (sin cuenta AWS)
+* **Calidad:** ruff, bandit, pytest (cobertura ≥ 85 %), prueba local del flujo completo.
+* **Seguridad:** pip-audit, gitleaks, Trivy (dependencias, secretos, Dockerfile, Terraform).
+* **Build:** dos builds desde cero con digest idéntico; la imagen publicada debe tener el mismo digest.
+* **IaC:** `fmt`, `validate`, `terraform test`, tflint, Checkov, `conftest verify`; en el despliegue, Conftest sobre el plan real.
+* **Despliegue:** autenticación sin llaves (WIF), `terraform apply`, canary con rollback por métricas, E2E, k6 (dev) y verificación de mínimo privilegio.
+
+## Ejecución local
 
 ```bash
-make install   # dependencias Python + checkov
-make ci        # lint, SAST, tests, SCA, build reproducible, terraform fmt/validate/test, checkov, OPA
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
+python -m pytest                 # pruebas + cobertura
+python scripts/prueba_local.py   # flujo completo con emuladores en memoria
+terraform -chdir=infra init -backend=false && terraform -chdir=infra test
+conftest verify -p policies
 ```
 
-Requiere Python 3.12+, Terraform ≥ 1.6, conftest y zip.
+## Configuración del repositorio
 
-## Despliegue en AWS
+1. `terraform -chdir=infra/bootstrap apply -var project_id=<proyecto>` (una vez, con credenciales de administrador).
+2. Variables de GitHub: `GCP_PROJECT_ID`, `GCP_WIF_PROVIDER`, `GCP_PLAN_SA`, `GCP_DEPLOY_SA`, `GCP_TFSTATE_BUCKET`, `ALERT_EMAIL`, `BQ_DATASET_ENTREGA1`.
+3. Secreto `GATEWAY_API_KEY` en los ambientes `dev` y `prod`; `prod` con revisores obligatorios.
 
-1. **Bootstrap** (una sola vez, con credenciales de administrador):
-   ```bash
-   cd infra/bootstrap && terraform init && terraform apply
-   ```
-2. En GitHub, en *Settings → Secrets and variables → Actions → Variables*, cree:
-   `AWS_ACCOUNT_ID`, `AWS_PLAN_ROLE_ARN`, `AWS_DEPLOY_ROLE_ARN` (outputs del bootstrap) y, si quiere recibir alertas, `ALARM_EMAIL`.
-3. En *Settings → Environments*, cree `dev` y `prod`. En `prod`, active **Required reviewers**.
-4. Haga push a `main`. El pipeline despliega en dev (con smoke test y prueba de carga) y, tras la aprobación, en prod con canary.
-5. Cargue el secreto del proveedor de pagos, que no se versiona:
-   ```bash
-   aws secretsmanager put-secret-value --secret-id orders-prod/payment-provider/api-key --secret-string '<valor>'
-   ```
-
-Mientras esas variables no existan, el pipeline ejecuta todas las etapas que no necesitan AWS y omite las de despliegue.
-
-## Probar el rollback automático
-
-Introduzca un error deliberado (por ejemplo, `raise RuntimeError` en `create_order`), haga push y genere tráfico. La alarma `lambda-error-rate` pasa a ALARM, CodeDeploy detiene el canary y devuelve el 100 % del tráfico a la versión anterior.
+Sin esas variables, el pipeline ejecuta todas las validaciones y omite los jobs que tocan GCP.

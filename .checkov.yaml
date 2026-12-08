@@ -1,27 +1,20 @@
 # Excepciones globales de Checkov. Cada una está justificada y registrada en el
-# documento (sección DevSecOps, "riesgos aceptados"). Revisión trimestral.
+# informe (sección DevSecOps, "riesgos aceptados"). Revisión trimestral.
 framework:
   - terraform
+  - dockerfile
   - github_actions
   - secrets
 compact: true
 quiet: true
 skip-check:
-  # Lambda fuera de VPC: sólo consume servicios regionales con endpoint público
-  # autenticado por IAM (DynamoDB, Secrets Manager); una VPC añadiría NAT
-  # (costo, punto único de fallo) y latencia de arranque sin reducir riesgo real.
-  - CKV_AWS_117
-  # DLQ: sólo aplica a invocaciones asíncronas; esta API es síncrona (el cliente
-  # recibe el error y reintenta con idempotencia por escritura condicional).
-  - CKV_AWS_116
-  # Code signing (AWS Signer): integridad cubierta por build reproducible +
-  # SHA-256 verificado + OIDC. Registrado como mejora futura.
-  - CKV_AWS_272
-  # Retención de logs de 1 año: se define 90 días (prod) por costo; los logs de
-  # auditoría de larga duración están en CloudTrail.
-  - CKV_AWS_338
-  # Caché de API Gateway deshabilitada intencionalmente (consistencia de pedidos).
-  - CKV_AWS_225
-  # Rotación automática: el secreto es una API key de un tercero que se rota en
-  # su consola; se documenta runbook de rotación manual cada 90 días.
-  - CKV2_AWS_57
+  # CSEK/CMEK en Pub/Sub, Artifact Registry y BigQuery: GCP cifra todo en reposo
+  # (AES-256, llaves de Google). CMEK exige alinear la ubicación de la llave con
+  # cada recurso (us-central1, US, global) y añade operación de rotación;
+  # se registra en la hoja de ruta como requisito regulatorio futuro.
+  - CKV_GCP_83
+  - CKV_GCP_84
+  - CKV_GCP_80
+  # Dockerfile sin HEALTHCHECK: Cloud Run ignora HEALTHCHECK; la salud se
+  # verifica con startup/liveness probes declaradas en infra/run.tf.
+  - CKV_DOCKER_2

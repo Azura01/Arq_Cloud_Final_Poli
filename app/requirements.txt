@@ -1,3 +1,0 @@
-# Dependencias de runtime (versiones exactas para builds reproducibles).
-# boto3 lo provee el runtime de AWS Lambda y no se empaqueta.
-aws-lambda-powertools[tracer]==3.4.1

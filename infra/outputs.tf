@@ -1,37 +1,29 @@
-output "api_url" {
-  description = "URL base de la API."
-  value       = aws_api_gateway_stage.v1.invoke_url
+output "api_urls" {
+  description = "URL de Cloud Run de la API por región (sin acceso público)."
+  value       = { for r, s in google_cloud_run_v2_service.api : r => s.uri }
 }
 
-output "lambda_function_name" {
-  value = aws_lambda_function.api.function_name
+output "funcion_urls" {
+  value = { for r, s in google_cloud_run_v2_service.funcion : r => s.uri }
 }
 
-output "lambda_published_version" {
-  description = "Versión publicada en este apply (objetivo del canary)."
-  value       = aws_lambda_function.api.version
+output "gateway_hosts" {
+  description = "Host público de cada gateway regional."
+  value       = { for r, g in google_api_gateway_gateway.gw : r => "https://${g.default_hostname}" }
 }
 
-output "lambda_alias" {
-  value = aws_lambda_alias.live.name
+output "lb_ip" {
+  value = var.enable_global_lb ? google_compute_global_address.lb[0].address : null
 }
 
-output "codedeploy_app" {
-  value = aws_codedeploy_app.api.name
+output "artifact_registry" {
+  value = "${var.region}-docker.pkg.dev/${var.project_id}/${google_artifact_registry_repository.imagenes.repository_id}"
 }
 
-output "codedeploy_group" {
-  value = aws_codedeploy_deployment_group.api.deployment_group_name
+output "servicios" {
+  value = { api = local.nombres.api, funcion = local.nombres.funcion, regiones = local.regiones }
 }
 
-output "pre_traffic_hook_arn" {
-  value = aws_lambda_function.pre_traffic_hook.arn
-}
-
-output "dashboard_url" {
-  value = "https://${var.region}.console.aws.amazon.com/cloudwatch/home?region=${var.region}#dashboards:name=${aws_cloudwatch_dashboard.slo.dashboard_name}"
-}
-
-output "dynamodb_table" {
-  value = aws_dynamodb_table.orders.name
+output "slo_ids" {
+  value = merge({ disponibilidad = google_monitoring_slo.disponibilidad.id }, { for k, s in google_monitoring_slo.latencia : k => s.id })
 }

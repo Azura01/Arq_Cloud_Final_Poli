@@ -1,17 +1,23 @@
 version: 2
 updates:
   - package-ecosystem: pip
-    directory: /app
-    schedule:
-      interval: weekly
-    groups:
-      python:
-        patterns: ["*"]
+    directory: /api
+    schedule: { interval: weekly }
+  - package-ecosystem: pip
+    directory: /funcion
+    schedule: { interval: weekly }
+  - package-ecosystem: docker
+    directories: ["/api", "/funcion"]
+    schedule: { interval: weekly }
   - package-ecosystem: terraform
-    directory: /infra
-    schedule:
-      interval: weekly
+    directories: ["/infra", "/infra/bootstrap"]
+    schedule: { interval: weekly }
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
-    schedule:
-      interval: weekly
+    schedule: { interval: weekly }
+    groups:
+      acciones:
+        patterns: ["*"]

@@ -1,24 +1,30 @@
 # ===========================================================================
-# Bootstrap (se aplica UNA vez, manualmente, con credenciales de administrador):
-#  * Bucket S3 + tabla DynamoDB para el estado remoto de Terraform.
-#  * Proveedor OIDC de GitHub y dos roles federados (sin llaves de larga duración):
-#      - orders-gha-plan   : sólo lectura, para PRs.
-#      - orders-gha-deploy : despliegue, sólo desde la rama main / environments.
-#    Ambos acotados por un permissions boundary.
+# Bootstrap (se aplica UNA vez, desde Cloud Shell, con un usuario administrador):
+#  * Bucket GCS para el estado remoto de Terraform (versionado).
+#  * Workload Identity Federation para GitHub Actions: el pipeline obtiene
+#    credenciales temporales; no existe ninguna llave de cuenta de servicio.
+#  * Dos identidades del pipeline:
+#      - academico-ci-plan   : solo lectura (pull requests).
+#      - academico-ci-deploy : despliegue, solo desde los environments dev/prod.
 # ===========================================================================
 terraform {
   required_version = ">= 1.6.0"
   required_providers {
-    aws = {
-      source  = "hashicorp/aws"
-      version = "~> 5.80"
+    google = {
+      source  = "hashicorp/google"
+      version = "~> 6.0"
     }
   }
 }
 
+variable "project_id" {
+  type    = string
+  default = "transglobal-gcp-pr"
+}
+
 variable "region" {
   type    = string
-  default = "us-east-1"
+  default = "us-central1"
 }
 
 variable "github_repository" {
@@ -26,315 +32,165 @@ variable "github_repository" {
   default = "Azura01/Arq_Cloud_Final_Poli"
 }
 
-provider "aws" {
-  region = var.region
-  default_tags {
-    tags = { Project = "orders", ManagedBy = "terraform", Stack = "bootstrap" }
-  }
+provider "google" {
+  project = var.project_id
+  region  = var.region
 }
 
-data "aws_caller_identity" "current" {}
+# ---------------- Estado remoto --------------------------------------------
+resource "google_storage_bucket" "tfstate" {
+  name                        = "${var.project_id}-tfstate"
+  location                    = "US" # multirregión: el estado sobrevive a la pérdida de una región
+  uniform_bucket_level_access = true
+  public_access_prevention    = "enforced"
+  force_destroy               = false
 
-locals {
-  account = data.aws_caller_identity.current.account_id
-  prefix  = "orders"
-}
-
-# ---------------- Estado remoto ---------------------------------------------
-resource "aws_s3_bucket" "state" {
-  bucket = "${local.prefix}-tfstate-${local.account}"
-  #checkov:skip=CKV_AWS_144:Replicación entre regiones del estado innecesaria para el alcance académico
-  #checkov:skip=CKV_AWS_18:Access logging del bucket de estado se delega a CloudTrail data events
-  #checkov:skip=CKV2_AWS_62:Notificaciones de eventos no requeridas para el bucket de estado
-}
-
-resource "aws_s3_bucket_versioning" "state" {
-  bucket = aws_s3_bucket.state.id
-  versioning_configuration {
-    status = "Enabled"
-  }
-}
-
-resource "aws_kms_key" "state" {
-  description         = "CMK estado Terraform"
-  enable_key_rotation = true
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [{
-      Sid       = "AccountAdmin"
-      Effect    = "Allow"
-      Principal = { AWS = "arn:aws:iam::${local.account}:root" }
-      Action    = "kms:*"
-      Resource  = "*"
-    }]
-  })
-}
-
-resource "aws_s3_bucket_server_side_encryption_configuration" "state" {
-  bucket = aws_s3_bucket.state.id
-  rule {
-    apply_server_side_encryption_by_default {
-      sse_algorithm     = "aws:kms"
-      kms_master_key_id = aws_kms_key.state.arn
-    }
-    bucket_key_enabled = true
-  }
-}
-
-resource "aws_s3_bucket_public_access_block" "state" {
-  bucket                  = aws_s3_bucket.state.id
-  block_public_acls       = true
-  block_public_policy     = true
-  ignore_public_acls      = true
-  restrict_public_buckets = true
-}
-
-resource "aws_s3_bucket_lifecycle_configuration" "state" {
-  bucket = aws_s3_bucket.state.id
-  rule {
-    id     = "expire-old-versions"
-    status = "Enabled"
-    filter {}
-    noncurrent_version_expiration {
-      noncurrent_days = 90
-    }
-    abort_incomplete_multipart_upload {
-      days_after_initiation = 7
-    }
-  }
-}
-
-resource "aws_dynamodb_table" "lock" {
-  name         = "${local.prefix}-tfstate-lock"
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "LockID"
-  attribute {
-    name = "LockID"
-    type = "S"
-  }
-  point_in_time_recovery {
+  versioning {
     enabled = true
   }
-  server_side_encryption {
-    enabled     = true
-    kms_key_arn = aws_kms_key.state.arn
-  }
-}
 
-# ---------------- GitHub OIDC -------------------------------------------------
-resource "aws_iam_openid_connect_provider" "github" {
-  url             = "https://token.actions.githubusercontent.com"
-  client_id_list  = ["sts.amazonaws.com"]
-  thumbprint_list = ["6938fd4d98bab03faadb97b34396831e3780aea1"]
-}
-
-data "aws_iam_policy_document" "trust_plan" {
-  statement {
-    actions = ["sts:AssumeRoleWithWebIdentity"]
-    principals {
-      type        = "Federated"
-      identifiers = [aws_iam_openid_connect_provider.github.arn]
-    }
+  lifecycle_rule {
     condition {
-      test     = "StringEquals"
-      variable = "token.actions.githubusercontent.com:aud"
-      values   = ["sts.amazonaws.com"]
+      num_newer_versions = 20
     }
-    condition {
-      test     = "StringLike"
-      variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repository}:*"]
+    action {
+      type = "Delete"
     }
   }
+  #checkov:skip=CKV_GCP_62:Access logs del bucket de estado delegados a Cloud Audit Logs (Data Access)
 }
 
-# Sólo los environments 'dev' y 'prod' (protegidos en GitHub) pueden desplegar.
-data "aws_iam_policy_document" "trust_deploy" {
-  statement {
-    actions = ["sts:AssumeRoleWithWebIdentity"]
-    principals {
-      type        = "Federated"
-      identifiers = [aws_iam_openid_connect_provider.github.arn]
-    }
-    condition {
-      test     = "StringEquals"
-      variable = "token.actions.githubusercontent.com:aud"
-      values   = ["sts.amazonaws.com"]
-    }
-    condition {
-      test     = "StringEquals"
-      variable = "token.actions.githubusercontent.com:sub"
-      values = [
-        "repo:${var.github_repository}:environment:dev",
-        "repo:${var.github_repository}:environment:prod",
-      ]
-    }
-  }
+# ---------------- Workload Identity Federation ---------------------------
+resource "google_iam_workload_identity_pool" "github" {
+  workload_identity_pool_id = "github-actions"
+  display_name              = "GitHub Actions"
 }
 
-# Permissions boundary: techo máximo para ambos roles. Aunque una política
-# adjunta se amplíe por error, nunca podrá salir de estos servicios ni tocar IAM
-# fuera del prefijo del proyecto.
-data "aws_iam_policy_document" "boundary" {
-  # Un permissions boundary es un TECHO, no una concesión: los comodines por
-  # servicio son intencionales; el permiso efectivo es la intersección con la
-  # política del rol, que sí está acotada por ARN.
-  #checkov:skip=CKV_AWS_356:Boundary = techo de permisos, no concesión
-  #checkov:skip=CKV_AWS_111:Boundary = techo de permisos, no concesión
-  #checkov:skip=CKV_AWS_110:Boundary = techo de permisos; incluye Deny explícito anti-escalada
-  #checkov:skip=CKV_AWS_109:Boundary = techo de permisos, no concesión
-  #checkov:skip=CKV_AWS_108:Boundary = techo de permisos, no concesión
-  statement {
-    sid    = "AllowedServices"
-    effect = "Allow"
-    actions = [
-      "lambda:*", "apigateway:*", "dynamodb:*", "logs:*", "cloudwatch:*", "sns:*",
-      "codedeploy:*", "kms:*", "secretsmanager:*", "wafv2:*", "xray:*",
-      "application-autoscaling:*", "s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:ListBucket", "s3:GetBucket*", "sts:GetCallerIdentity", "iam:Get*", "iam:List*",
-      "access-analyzer:ValidatePolicy", "tag:GetResources",
-    ]
-    resources = ["*"]
+resource "google_iam_workload_identity_pool_provider" "github" {
+  workload_identity_pool_id          = google_iam_workload_identity_pool.github.workload_identity_pool_id
+  workload_identity_pool_provider_id = "github-oidc"
+  display_name                       = "GitHub OIDC"
+
+  attribute_mapping = {
+    "google.subject"        = "assertion.sub"
+    "attribute.repository"  = "assertion.repository"
+    "attribute.environment" = "assertion.environment"
+    "attribute.ref"         = "assertion.ref"
   }
-  statement {
-    sid       = "ProjectScopedIam"
-    effect    = "Allow"
-    actions   = ["iam:CreateRole", "iam:DeleteRole", "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:TagRole", "iam:UntagRole", "iam:UpdateAssumeRolePolicy", "iam:PassRole", "iam:CreateServiceLinkedRole"]
-    resources = ["arn:aws:iam::${local.account}:role/${local.prefix}-*", "arn:aws:iam::${local.account}:role/aws-service-role/*"]
-  }
-  statement {
-    sid       = "NoBoundaryTampering"
-    effect    = "Deny"
-    actions   = ["iam:DeleteRolePermissionsBoundary", "iam:PutRolePermissionsBoundary", "iam:CreatePolicyVersion", "iam:DeletePolicy"]
-    resources = ["*"]
+
+  # Solo tokens de ESTE repositorio y de jobs que corren en un environment
+  # (dev/prod): un fork, otra rama sin environment u otro repo no obtienen
+  # credenciales aunque compartan el proveedor OIDC de GitHub.
+  attribute_condition = "assertion.sub == 'repo:Azura01/Arq_Cloud_Final_Poli:environment:prod' || assertion.sub == 'repo:Azura01/Arq_Cloud_Final_Poli:environment:dev'"
+
+  oidc {
+    issuer_uri = "https://token.actions.githubusercontent.com"
   }
 }
 
-resource "aws_iam_policy" "boundary" {
-  name   = "${local.prefix}-gha-boundary"
-  policy = data.aws_iam_policy_document.boundary.json
+locals {
+  pool = google_iam_workload_identity_pool.github.name
 }
 
-resource "aws_iam_role" "plan" {
-  name                 = "${local.prefix}-gha-plan"
-  assume_role_policy   = data.aws_iam_policy_document.trust_plan.json
-  permissions_boundary = aws_iam_policy.boundary.arn
-  max_session_duration = 3600
+# ---------------- Identidad de PLAN (solo lectura) --------------------------
+resource "google_service_account" "plan" {
+  account_id   = "academico-ci-plan"
+  display_name = "Pipeline: terraform plan (solo lectura)"
 }
 
-resource "aws_iam_role_policy_attachment" "plan_readonly" {
-  role       = aws_iam_role.plan.name
-  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+resource "google_service_account_iam_member" "plan_wif" {
+  service_account_id = google_service_account.plan.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${local.pool}/attribute.repository/${var.github_repository}"
 }
 
-data "aws_iam_policy_document" "state_access" {
-  statement {
-    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-    resources = ["${aws_s3_bucket.state.arn}/orders/*"]
-  }
-  statement {
-    actions   = ["s3:ListBucket"]
-    resources = [aws_s3_bucket.state.arn]
-  }
-  statement {
-    actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"]
-    resources = [aws_dynamodb_table.lock.arn]
-  }
-  statement {
-    actions   = ["kms:Decrypt", "kms:Encrypt", "kms:GenerateDataKey"]
-    resources = [aws_kms_key.state.arn]
-  }
-  statement {
-    actions   = ["access-analyzer:ValidatePolicy"]
-    resources = ["*"]
-  }
+resource "google_project_iam_member" "plan" {
+  for_each = toset([
+    "roles/iam.securityReviewer", "roles/run.viewer", "roles/pubsub.viewer", "roles/datastore.viewer",
+    "roles/secretmanager.viewer", "roles/apigateway.viewer", "roles/monitoring.viewer",
+    "roles/logging.viewer", "roles/artifactregistry.reader", "roles/bigquery.metadataViewer",
+    "roles/compute.viewer", "roles/iam.serviceAccountViewer",
+  ])
+  project = var.project_id
+  role    = each.value
+  member  = google_service_account.plan.member
 }
 
-resource "aws_iam_role_policy" "plan_state" {
-  name   = "state-access"
-  role   = aws_iam_role.plan.id
-  policy = data.aws_iam_policy_document.state_access.json
+# ---------------- Identidad de DEPLOY --------------------------------------
+resource "google_service_account" "deploy" {
+  account_id   = "academico-ci-deploy"
+  display_name = "Pipeline: despliegue (environments dev/prod)"
 }
 
-resource "aws_iam_role" "deploy" {
-  name                 = "${local.prefix}-gha-deploy"
-  assume_role_policy   = data.aws_iam_policy_document.trust_deploy.json
-  permissions_boundary = aws_iam_policy.boundary.arn
-  max_session_duration = 3600
+# Solo los jobs que corren en un environment protegido de GitHub pueden
+# suplantar esta cuenta (prod exige aprobación manual de un revisor).
+resource "google_service_account_iam_member" "deploy_wif" {
+  for_each           = toset(["dev", "prod"])
+  service_account_id = google_service_account.deploy.name
+  role               = "roles/iam.workloadIdentityUser"
+  member             = "principalSet://iam.googleapis.com/${local.pool}/attribute.environment/${each.value}"
 }
 
-# Política de despliegue: servicios del stack, recursos con prefijo del proyecto.
-data "aws_iam_policy_document" "deploy" {
-  source_policy_documents = [data.aws_iam_policy_document.state_access.json]
+resource "google_project_iam_member" "deploy" {
+  #checkov:skip=CKV_GCP_49:serviceAccountAdmin requerido para crear las 4 cuentas de runtime; la cuenta de deploy no tiene llaves y solo se usa vía WIF desde environments protegidos
+  for_each = toset([
+    "roles/run.admin", "roles/pubsub.admin", "roles/datastore.owner", "roles/secretmanager.admin",
+    "roles/apigateway.admin", "roles/monitoring.editor", "roles/logging.configWriter",
+    "roles/artifactregistry.writer", "roles/artifactregistry.admin", "roles/bigquery.dataOwner",
+    "roles/compute.loadBalancerAdmin", "roles/compute.securityAdmin", "roles/iam.serviceAccountAdmin",
+    "roles/serviceusage.serviceUsageConsumer",
+  ])
+  project = var.project_id
+  role    = each.value
+  member  = google_service_account.deploy.member
+}
 
-  statement {
-    sid = "ProjectResources"
-    actions = [
-      "lambda:*", "dynamodb:*", "logs:*", "sns:*", "codedeploy:*", "secretsmanager:*",
-    ]
-    resources = [
-      "arn:aws:lambda:*:${local.account}:function:${local.prefix}-*",
-      "arn:aws:lambda:*:${local.account}:function:CodeDeployHook_${local.prefix}-*",
-      "arn:aws:dynamodb:*:${local.account}:table/${local.prefix}-*",
-      "arn:aws:logs:*:${local.account}:log-group:*${local.prefix}-*",
-      "arn:aws:sns:*:${local.account}:${local.prefix}-*",
-      "arn:aws:codedeploy:*:${local.account}:application:${local.prefix}-*",
-      "arn:aws:codedeploy:*:${local.account}:deploymentgroup:${local.prefix}-*",
-      "arn:aws:codedeploy:*:${local.account}:deploymentconfig:*",
-      "arn:aws:secretsmanager:*:${local.account}:secret:${local.prefix}-*",
-    ]
-  }
-
-  statement {
-    # Servicios sin ARN conocido antes de crear el recurso (IDs aleatorios).
-    sid = "ServicesWithoutPredictableArns"
-    actions = [
-      "apigateway:*", "wafv2:*", "kms:*", "cloudwatch:*", "application-autoscaling:*",
-      "logs:DescribeLogGroups", "lambda:GetAccountSettings",
-    ]
-    resources = ["*"]
-    condition {
-      test     = "StringEquals"
-      variable = "aws:RequestedRegion"
-      values   = ["us-east-1", "us-west-2"]
-    }
-  }
-
-  statement {
-    sid = "ProjectRoles"
-    actions = [
-      "iam:CreateRole", "iam:DeleteRole", "iam:GetRole", "iam:PutRolePolicy", "iam:GetRolePolicy",
-      "iam:DeleteRolePolicy", "iam:AttachRolePolicy", "iam:DetachRolePolicy", "iam:ListRolePolicies",
-      "iam:ListAttachedRolePolicies", "iam:TagRole", "iam:UntagRole", "iam:ListInstanceProfilesForRole",
-      "iam:UpdateAssumeRolePolicy",
-    ]
-    resources = ["arn:aws:iam::${local.account}:role/${local.prefix}-*"]
-  }
-
-  statement {
-    sid       = "PassOnlyToExpectedServices"
-    actions   = ["iam:PassRole"]
-    resources = ["arn:aws:iam::${local.account}:role/${local.prefix}-*"]
-    condition {
-      test     = "StringEquals"
-      variable = "iam:PassedToService"
-      values   = ["lambda.amazonaws.com", "codedeploy.amazonaws.com", "apigateway.amazonaws.com"]
-    }
-  }
-
-  statement {
-    sid       = "ServiceLinkedRoles"
-    actions   = ["iam:CreateServiceLinkedRole"]
-    resources = ["arn:aws:iam::${local.account}:role/aws-service-role/*"]
+# Puede otorgar roles en el proyecto, pero SOLO los que usa el flujo de eventos
+# (condición IAM sobre los roles modificados): nunca owner/editor ni roles de IAM.
+resource "google_project_iam_member" "deploy_iam_acotado" {
+  #checkov:skip=CKV_GCP_49:Rol acotado por condición IAM: solo puede conceder roles/datastore.user
+  project = var.project_id
+  role    = "roles/resourcemanager.projectIamAdmin"
+  member  = google_service_account.deploy.member
+  condition {
+    title       = "solo-roles-del-flujo"
+    description = "Limita los roles que el pipeline puede conceder"
+    expression  = "api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/datastore.user'])"
   }
 }
 
-resource "aws_iam_role_policy" "deploy" {
-  name   = "deploy"
-  role   = aws_iam_role.deploy.id
-  policy = data.aws_iam_policy_document.deploy.json
+# Puede asignar (actAs) solo las cuentas de runtime del flujo.
+resource "google_project_iam_member" "deploy_act_as" {
+  #checkov:skip=CKV_GCP_41:actAs acotado por condición a las cuentas academico-* (requerido para desplegar Cloud Run)
+  #checkov:skip=CKV_GCP_49:actAs acotado por condición a las cuentas academico-*
+  project = var.project_id
+  role    = "roles/iam.serviceAccountUser"
+  member  = google_service_account.deploy.member
+  condition {
+    title      = "solo-cuentas-academico"
+    expression = "resource.name.extract('serviceAccounts/{sa}@').startsWith('academico-')"
+  }
 }
 
-output "state_bucket" { value = aws_s3_bucket.state.bucket }
-output "lock_table" { value = aws_dynamodb_table.lock.name }
-output "plan_role_arn" { value = aws_iam_role.plan.arn }
-output "deploy_role_arn" { value = aws_iam_role.deploy.arn }
+resource "google_storage_bucket_iam_member" "estado" {
+  for_each = { plan = google_service_account.plan.member, deploy = google_service_account.deploy.member }
+  bucket   = google_storage_bucket.tfstate.name
+  role     = "roles/storage.objectUser"
+  member   = each.value
+}
+
+output "workload_identity_provider" {
+  value = google_iam_workload_identity_pool_provider.github.name
+}
+
+output "plan_service_account" {
+  value = google_service_account.plan.email
+}
+
+output "deploy_service_account" {
+  value = google_service_account.deploy.email
+}
+
+output "tfstate_bucket" {
+  value = google_storage_bucket.tfstate.name
+}

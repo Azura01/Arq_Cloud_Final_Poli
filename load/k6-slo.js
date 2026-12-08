@@ -1,50 +1,33 @@
-// Prueba de carga que valida los SLO de latencia y disponibilidad.
-// Uso: k6 run -e BASE_URL=https://.../v1 load/k6-slo.js
-// Exporta p95/p99 y falla el job si se violan los umbrales (thresholds).
+// Prueba de carga contra los SLO (Entrega 3). Uso:
+//   k6 run -e GATEWAY_URL=https://... -e API_KEY=... load/k6-slo.js
+// Falla (código != 0) si se violan los umbrales: queda como validación del pipeline.
 import http from 'k6/http';
-import { check, sleep } from 'k6';
-
-const BASE = __ENV.BASE_URL;
+import { check } from 'k6';
+import { uuidv4 } from 'https://jslib.k6.io/k6-utils/1.4.0/index.js';
 
 export const options = {
   scenarios: {
-    ramp: {
+    rampa: {
       executor: 'ramping-arrival-rate',
-      startRate: 5,
-      timeUnit: '1s',
-      preAllocatedVUs: 50,
-      maxVUs: 200,
+      startRate: 2, timeUnit: '1s', preAllocatedVUs: 20, maxVUs: 100,
       stages: [
-        { target: 20, duration: '1m' },  // calentamiento
-        { target: 100, duration: '2m' }, // carga sostenida -> dispara autoescalado
+        { target: 5, duration: '1m' },   // calentamiento (1 instancia)
+        { target: 8, duration: '2m' },   // carga sostenida bajo la cuota de 600/min
         { target: 0, duration: '30s' },
       ],
     },
   },
   thresholds: {
-    'http_req_duration{endpoint:create}': ['p(95)<300', 'p(99)<800'],
-    'http_req_duration{endpoint:get}': ['p(95)<200', 'p(99)<500'],
-    http_req_failed: ['rate<0.001'], // SLO 99.9 %
-    checks: ['rate>0.999'],
+    'http_req_duration{endpoint:eventos}': ['p(95)<300', 'p(99)<1000'],
+    'checks{tipo:aceptado}': ['rate>0.999'],   // SLO de disponibilidad 99,9 %
   },
   summaryTrendStats: ['avg', 'med', 'p(90)', 'p(95)', 'p(99)', 'max'],
 };
 
 export default function () {
-  const payload = JSON.stringify({
-    customer_id: `load-${__VU}`,
-    items: [{ sku: 'SKU-LOAD', quantity: 1, unit_price: '5.00' }],
-  });
-  const res = http.post(`${BASE}/orders`, payload, {
-    headers: { 'Content-Type': 'application/json' },
-    tags: { endpoint: 'create' },
-  });
-  check(res, { 'create 201': (r) => r.status === 201 });
-
-  if (res.status === 201) {
-    const id = res.json('order_id');
-    const g = http.get(`${BASE}/orders/${id}`, { tags: { endpoint: 'get' } });
-    check(g, { 'get 200': (r) => r.status === 200 });
-  }
-  sleep(0.1);
+  const r = http.post(`${__ENV.GATEWAY_URL}/eventos`,
+    JSON.stringify({ tipo_evento: 'TRANSACCION_REGISTRADA', monto: 1000 + __ITER, moneda: 'COP' }),
+    { headers: { 'Content-Type': 'application/json', 'x-api-key': __ENV.API_KEY, 'Idempotency-Key': uuidv4() },
+      tags: { endpoint: 'eventos' } });
+  check(r, { '202 aceptado': (x) => x.status === 202 }, { tipo: 'aceptado' });
 }
