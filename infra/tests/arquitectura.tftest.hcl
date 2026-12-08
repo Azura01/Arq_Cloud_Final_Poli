@@ -99,6 +99,10 @@ run "observabilidad_slo" {
     condition     = length(google_logging_metric.estado) == 3
     error_message = "Métricas CREATED/DUPLICATE/INVALID (Entrega 2)"
   }
+  assert {
+    condition     = length(google_monitoring_alert_policy.uptime) == length(google_api_gateway_gateway.gw) && alltrue([for a in google_monitoring_alert_policy.uptime : a.severity == "CRITICAL"])
+    error_message = "Alerta de uptime crítica por cada región"
+  }
 }
 
 run "dev_economico" {

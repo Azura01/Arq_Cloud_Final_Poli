@@ -99,7 +99,7 @@ resource "google_monitoring_alert_policy" "burn_rate" {
 
   documentation {
     mime_type = "text/markdown"
-    content   = "Se está consumiendo el presupuesto de error a ${each.value.factor}x. 1) Revisar despliegues recientes (¿canary en curso?). 2) Logs de academico-api con severity>=ERROR filtrando por version. 3) Si coincide con un release, ejecutar rollback (scripts/canary.py --rollback)."
+    content   = "Se está consumiendo el presupuesto de error a ${each.value.factor}x. 1) Revisar despliegues recientes (¿canary en curso?). 2) Logs de academico-api con severity>=ERROR filtrando por version. 3) Si coincide con un release, ejecutar rollback (docs/runbooks/rollback.md)."
   }
   notification_channels = local.canales
 }
@@ -203,6 +203,38 @@ resource "google_monitoring_uptime_check_config" "gateway" {
     }
   }
   selected_regions = ["USA_IOWA", "USA_VIRGINIA", "SOUTH_AMERICA"]
+}
+
+# Alerta de uptime: falla vista desde fuera en al menos 2 de las 3 ubicaciones
+# de sondeo (evita falsos positivos por un problema de red de una sola ubicación).
+resource "google_monitoring_alert_policy" "uptime" {
+  for_each     = google_monitoring_uptime_check_config.gateway
+  display_name = "Uptime: ${each.key} no responde"
+  combiner     = "OR"
+  severity     = "CRITICAL"
+  conditions {
+    display_name = "check_passed falso en >= 2 ubicaciones"
+    condition_threshold {
+      filter          = "metric.type=\"monitoring.googleapis.com/uptime_check/check_passed\" AND resource.type=\"uptime_url\" AND metric.labels.check_id=\"${each.value.uptime_check_id}\""
+      comparison      = "COMPARISON_GT"
+      threshold_value = 1
+      duration        = "60s"
+      aggregations {
+        alignment_period     = "300s"
+        per_series_aligner   = "ALIGN_NEXT_OLDER"
+        cross_series_reducer = "REDUCE_COUNT_FALSE"
+        group_by_fields      = ["resource.label.*"]
+      }
+      trigger {
+        count = 1
+      }
+    }
+  }
+  documentation {
+    mime_type = "text/markdown"
+    content   = "El gateway de ${each.key} no responde desde fuera. El LB global deja de enviarle tráfico; seguir docs/runbooks/failover-regional.md."
+  }
+  notification_channels = local.canales
 }
 
 # ---------------- Presupuesto (recomendación de la Entrega 2) ---------------
