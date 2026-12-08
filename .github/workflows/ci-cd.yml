@@ -34,8 +34,8 @@ jobs:
     name: Calidad (lint, SAST, pruebas)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
@@ -51,7 +51,7 @@ jobs:
         run: python scripts/prueba_local.py
       - name: Sintaxis de los scripts
         run: for f in scripts/*.sh; do bash -n "$f"; done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: reportes-pruebas
@@ -64,10 +64,10 @@ jobs:
     name: Seguridad (dependencias, secretos, configuración)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
       - name: Escaneo de dependencias (pip-audit sobre los lockfiles con hash)
@@ -75,7 +75,7 @@ jobs:
           pip install pip-audit==2.7.3
           for c in api funcion; do pip-audit --require-hashes --disable-pip -r $c/requirements.lock; done
       - name: Secretos en el historial (gitleaks)
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Trivy (vulnerabilidades, secretos, Dockerfile y Terraform)
@@ -97,8 +97,8 @@ jobs:
       matrix:
         componente: [api, funcion]
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
       - name: Construir dos veces y comparar digest
         id: build
         run: scripts/build_reproducible.sh ${{ matrix.componente }}
@@ -116,7 +116,7 @@ jobs:
           echo "$D" > digest-${{ matrix.componente }}.txt
           echo "### Imagen ${{ matrix.componente }} reproducible ✅" >> "$GITHUB_STEP_SUMMARY"
           echo "\`$D\`" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: digest-${{ matrix.componente }}
           path: digest-${{ matrix.componente }}.txt
@@ -127,8 +127,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: [calidad, seguridad]
     steps:
-      - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ env.TF_VERSION }}
       - name: terraform fmt
@@ -141,7 +141,7 @@ jobs:
           done
       - name: terraform test (pruebas de arquitectura con proveedores simulados)
         run: terraform -chdir=infra test
-      - uses: terraform-linters/setup-tflint@v4
+      - uses: terraform-linters/setup-tflint@v6
       - name: tflint (reglas de Google)
         env:
           GITHUB_TOKEN: ${{ github.token }}

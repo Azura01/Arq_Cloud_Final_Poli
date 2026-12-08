@@ -46,22 +46,22 @@ jobs:
       SUFIJO: ${{ inputs.environment == 'prod' && '' || '-dev' }}
       API_KEY: ${{ secrets.GATEWAY_API_KEY }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: digest-*
           merge-multiple: true
 
       - name: Credenciales temporales (Workload Identity Federation, sin llaves)
-        uses: google-github-actions/auth@v2
+        uses: google-github-actions/auth@v3
         with:
           workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
           service_account: ${{ inputs.apply && vars.GCP_DEPLOY_SA || vars.GCP_PLAN_SA }}
 
-      - uses: google-github-actions/setup-gcloud@v2
+      - uses: google-github-actions/setup-gcloud@v3
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
@@ -89,7 +89,7 @@ jobs:
           curl -sSL https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz | tar xz conftest
           ./conftest test plan.json -p ../policies
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: plan-${{ inputs.environment }}
           path: infra/plan.txt
@@ -109,7 +109,7 @@ jobs:
           echo "gateway=$(terraform output -json gateway_hosts | jq -r '.["${{ env.REGION }}"]')" >> "$GITHUB_OUTPUT"
           echo "api_url=$(terraform output -json api_urls | jq -r '.["${{ env.REGION }}"]')" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
         if: inputs.apply
 
       - name: "Publicar imágenes (mismo digest verificado en CI, build once)"
