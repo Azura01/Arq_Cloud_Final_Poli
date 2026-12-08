@@ -1,0 +1,213 @@
+# Pipeline CI/CD (pipeline-as-code) de la Orders API.
+#
+#  PR  ──► calidad ─┐
+#          seguridad ├─► build reproducible ─► IaC (validate/test/checkov/opa) ─► plan (dev)
+#                    │
+#  main ─────────────┴─► ... ─► deploy DEV (all-at-once + smoke + carga SLO)
+#                              ─► [aprobación manual] ─► deploy PROD (canary 10 %/5 min + rollback automático)
+#
+# Los jobs que tocan AWS sólo se ejecutan si existen las variables del repo
+# AWS_ACCOUNT_ID / AWS_PLAN_ROLE_ARN / AWS_DEPLOY_ROLE_ARN (autenticación OIDC,
+# sin llaves de acceso almacenadas).
+name: ci-cd
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHON_VERSION: "3.12"
+  TF_VERSION: "1.9.8"
+  CONFTEST_VERSION: "0.56.0"
+
+jobs:
+  # ───────────────────────────── 1. Calidad del código ─────────────────────
+  quality:
+    name: Calidad (lint, SAST, tests)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: app/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - name: Lint y formato (ruff)
+        run: |
+          ruff check src tests --output-format=github
+          ruff format --check src tests
+      - name: SAST (bandit)
+        run: bandit -r src -c pyproject.toml
+      - name: Pruebas unitarias + cobertura >= 85 %
+        run: pytest --junitxml=junit.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-reports
+          path: |
+            app/junit.xml
+            app/coverage.xml
+
+  # ───────────────────────────── 2. Seguridad de la cadena de suministro ───
+  security:
+    name: Seguridad (SCA, secretos, misconfig)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Escaneo de dependencias (pip-audit, OSV/PyPI advisory)
+        run: |
+          pip install pip-audit==2.7.3
+          pip-audit --require-hashes --disable-pip -r app/requirements.lock --format columns
+      - name: Detección de secretos (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Trivy (vulnerabilidades, secretos, IaC)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scanners: vuln,secret,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          skip-dirs: infra/tests
+          trivyignores: .trivyignore
+          exit-code: "1"
+          format: table
+
+  # ───────────────────────────── 3. Build reproducible ─────────────────────
+  build:
+    name: Build reproducible
+    runs-on: ubuntu-latest
+    needs: [quality, security]
+    outputs:
+      sha256: ${{ steps.verify.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Build #1
+        run: scripts/build.sh dist/orders-api.zip
+      - name: Build #2 y verificación de reproducibilidad
+        id: verify
+        run: |
+          sleep 2
+          scripts/build.sh /tmp/rebuild.zip
+          A=$(cut -d' ' -f1 dist/orders-api.zip.sha256); B=$(cut -d' ' -f1 /tmp/rebuild.zip.sha256)
+          echo "build1=$A"; echo "build2=$B"
+          test "$A" = "$B" || { echo "::error::Build NO reproducible"; exit 1; }
+          echo "sha256=$A" >> "$GITHUB_OUTPUT"
+          echo "### Artefacto reproducible ✅" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`$A\`  orders-api.zip ($(du -h dist/orders-api.zip | cut -f1))" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lambda-package
+          path: dist/orders-api.zip*
+          retention-days: 30
+
+  # ───────────────────────────── 4. Infraestructura como código ────────────
+  iac:
+    name: IaC (fmt, validate, test, Checkov, OPA)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: lambda-package
+          path: dist
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+      - name: terraform fmt
+        run: terraform fmt -check -recursive infra
+      - name: terraform validate (stack + bootstrap)
+        run: |
+          for d in infra infra/bootstrap; do
+            terraform -chdir=$d init -backend=false -input=false
+            terraform -chdir=$d validate
+          done
+      - name: terraform test (pruebas de arquitectura con mock provider)
+        run: terraform -chdir=infra test
+      - uses: terraform-linters/setup-tflint@v4
+      - name: tflint
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --chdir=infra --init
+          tflint --chdir=infra --format compact
+      - name: Checkov (políticas de seguridad IaC)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: infra
+          config_file: .checkov.yaml
+      - name: Políticas como código - pruebas unitarias OPA
+        run: |
+          curl -sSL https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz | tar xz conftest
+          ./conftest verify -p policies
+
+  # ───────────────────────────── 5. Plan en PR (sólo lectura) ──────────────
+  plan:
+    name: Plan dev (PR)
+    if: github.event_name == 'pull_request' && vars.AWS_PLAN_ROLE_ARN != ''
+    needs: iac
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      environment: dev
+      apply: false
+    secrets: inherit
+
+  # ───────────────────────────── 6. Despliegue DEV ─────────────────────────
+  deploy-dev:
+    name: Deploy DEV
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ROLE_ARN != ''
+    needs: iac
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      environment: dev
+      apply: true
+      load_test: true
+    secrets: inherit
+
+  # ───────────────────────────── 7. Despliegue PROD (canary) ───────────────
+  deploy-prod:
+    name: Deploy PROD (canary)
+    needs: deploy-dev
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      id-token: write
+      contents: read
+    with:
+      environment: prod
+      apply: true
+    secrets: inherit

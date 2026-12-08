@@ -1,0 +1,11 @@
+flowchart LR
+  A[Push / PR] --> Q[Calidad<br/>ruff · bandit · pytest 85%]
+  A --> S[Seguridad<br/>pip-audit · gitleaks · Trivy]
+  Q --> B[Build reproducible<br/>2 builds = mismo SHA-256]
+  S --> B
+  B --> I[IaC<br/>fmt · validate · terraform test<br/>tflint · Checkov · OPA verify]
+  I -->|PR| P[Plan dev + Conftest + Access Analyzer]
+  I -->|main| D[Deploy DEV<br/>apply · all-at-once · smoke · k6 SLO]
+  D --> G{Aprobación<br/>manual}
+  G --> PR[Deploy PROD<br/>canary 10%/5min · hook · alarmas]
+  PR -->|alarma| RB[Rollback automático]

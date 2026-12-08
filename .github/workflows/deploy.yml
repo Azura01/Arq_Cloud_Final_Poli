@@ -1,0 +1,151 @@
+# Workflow reutilizable: plan -> políticas -> apply -> canary -> smoke -> carga.
+name: deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      apply:
+        type: boolean
+        default: false
+      load_test:
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  TF_VERSION: "1.9.8"
+  CONFTEST_VERSION: "0.56.0"
+  AWS_REGION: us-east-1
+
+jobs:
+  deploy:
+    name: ${{ inputs.apply && 'apply' || 'plan' }} ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    # El environment 'prod' exige aprobación manual (required reviewers en GitHub)
+    # y el claim OIDC 'environment:<env>' es lo único que acepta la trust policy
+    # del rol de despliegue.
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: lambda-package
+          path: dist
+
+      - name: Verificar integridad del artefacto (SHA-256)
+        working-directory: dist
+        run: sha256sum -c orders-api.zip.sha256
+
+      - name: Credenciales AWS temporales (OIDC, sin secretos)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.apply && vars.AWS_DEPLOY_ROLE_ARN || vars.AWS_PLAN_ROLE_ARN }}
+          role-session-name: gha-${{ inputs.environment }}-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform init
+        run: >
+          terraform init -input=false
+          -backend-config=envs/${{ inputs.environment }}.backend.hcl
+          -backend-config=bucket=orders-tfstate-${{ vars.AWS_ACCOUNT_ID }}
+
+      - name: terraform plan
+        run: |
+          terraform plan -input=false -lock-timeout=5m -out=tfplan \
+            -var-file=envs/${{ inputs.environment }}.tfvars \
+            -var app_version=${GITHUB_SHA::7} \
+            -var lambda_package_path=../dist/orders-api.zip \
+            -var alarm_email=${{ vars.ALARM_EMAIL }}
+          terraform show -json tfplan > plan.json
+          terraform show -no-color tfplan > plan.txt
+
+      - name: Políticas como código sobre el plan (OPA/Conftest)
+        run: |
+          curl -sSL https://github.com/open-policy-agent/conftest/releases/download/v${CONFTEST_VERSION}/conftest_${CONFTEST_VERSION}_Linux_x86_64.tar.gz | tar xz conftest
+          ./conftest test plan.json -p ../policies --all-namespaces
+
+      - name: Mínimo privilegio validado (IAM Access Analyzer)
+        run: |
+          pip install --quiet boto3
+          python ../scripts/validate_iam.py plan.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plan-${{ inputs.environment }}
+          path: |
+            infra/plan.txt
+            infra/plan.json
+
+      - name: terraform apply
+        if: inputs.apply
+        run: terraform apply -input=false -lock-timeout=5m tfplan
+
+      - name: Leer outputs
+        if: inputs.apply
+        id: out
+        run: |
+          {
+            echo "api_url=$(terraform output -raw api_url)"
+            echo "fn=$(terraform output -raw lambda_function_name)"
+            echo "alias=$(terraform output -raw lambda_alias)"
+            echo "version=$(terraform output -raw lambda_published_version)"
+            echo "app=$(terraform output -raw codedeploy_app)"
+            echo "group=$(terraform output -raw codedeploy_group)"
+            echo "hook=$(terraform output -raw pre_traffic_hook_arn)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Release progresivo con CodeDeploy (canary + rollback automático)
+        if: inputs.apply
+        run: >
+          ../scripts/deploy_canary.sh
+          "${{ steps.out.outputs.fn }}" "${{ steps.out.outputs.alias }}"
+          "${{ steps.out.outputs.version }}" "${{ steps.out.outputs.app }}"
+          "${{ steps.out.outputs.group }}" "${{ steps.out.outputs.hook }}"
+
+      - name: Smoke test
+        if: inputs.apply
+        run: ../scripts/smoke_test.sh "${{ steps.out.outputs.api_url }}"
+
+      - uses: grafana/setup-k6-action@v1
+        if: inputs.apply && inputs.load_test
+
+      - name: Prueba de carga contra SLO (p95/p99, error rate)
+        if: inputs.apply && inputs.load_test
+        working-directory: .
+        run: k6 run -e BASE_URL=${{ steps.out.outputs.api_url }} --summary-export=k6-summary.json load/k6-slo.js
+
+      - uses: actions/upload-artifact@v4
+        if: always() && inputs.load_test
+        with:
+          name: k6-summary-${{ inputs.environment }}
+          path: k6-summary.json
+          if-no-files-found: ignore
+
+      - name: Resumen del despliegue
+        if: inputs.apply
+        run: |
+          {
+            echo "### Despliegue ${{ inputs.environment }} ✅"
+            echo "| Campo | Valor |"; echo "|---|---|"
+            echo "| API | ${{ steps.out.outputs.api_url }} |"
+            echo "| Versión Lambda | ${{ steps.out.outputs.version }} |"
+            echo "| Commit | ${GITHUB_SHA::7} |"
+          } >> "$GITHUB_STEP_SUMMARY"
