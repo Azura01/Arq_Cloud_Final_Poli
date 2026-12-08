@@ -3,7 +3,7 @@
 Ejecuta el código REAL de api/main.py y funcion/main.py. Solo se reemplazan
 los servicios administrados por dobles en memoria:
 - Pub/Sub: entrega cada mensaje a la función y aplica la misma política que
-  configura scripts/30-deploy.sh (máximo 5 intentos; después, DLQ).
+  configura infra/pubsub.tf (máximo 5 intentos; después, DLQ).
 - Firestore: create() falla con AlreadyExists si el documento existe, y se le
   pueden inyectar caídas transitorias (ServiceUnavailable).
 
@@ -21,7 +21,7 @@ from cloudevents.http import CloudEvent
 from google.api_core.exceptions import AlreadyExists, ServiceUnavailable
 
 RAIZ = Path(__file__).resolve().parent.parent
-MAX_INTENTOS = 5  # igual que --max-delivery-attempts en scripts/30-deploy.sh
+MAX_INTENTOS = 5  # igual que max_delivery_attempts en infra/pubsub.tf
 
 
 def cargar(nombre, ruta):
@@ -164,7 +164,7 @@ def mostrar_funcion():
 
 
 print("PRUEBA LOCAL: código real de api/ y funcion/; Pub/Sub y Firestore en memoria")
-print(f"Política de entrega: hasta {MAX_INTENTOS} intentos y luego DLQ (igual que scripts/30-deploy.sh)\n")
+print(f"Política de entrega: hasta {MAX_INTENTOS} intentos y luego DLQ (igual que infra/pubsub.tf)\n")
 
 print("[1] Evento válido con Idempotency-Key")
 mostrar_api(*enviar(VALIDO, CLAVE_1))

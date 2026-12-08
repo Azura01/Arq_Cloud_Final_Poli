@@ -1,6 +1,6 @@
 # Configuración de API Gateway (API `academico-finanzas`).
 # Swagger 2.0 es el formato que exige API Gateway.
-# Reemplace BACKEND_URL por la URL de Cloud Run (lo hace scripts/40-gateway.sh).
+# BACKEND_URL se reemplaza por la URL de Cloud Run de cada región (infra/gateway.tf).
 swagger: '2.0'
 info:
   title: academico-eventos-financieros
