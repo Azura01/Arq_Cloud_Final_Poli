@@ -153,7 +153,7 @@ jobs:
           done
       - name: terraform test (pruebas de arquitectura con mock provider)
         run: terraform -chdir=infra test
-      - uses: terraform-linters/setup-tflint@v4
+      - uses: terraform-linters/setup-tflint@v6
       - name: tflint
         env:
           GITHUB_TOKEN: ${{ github.token }}
