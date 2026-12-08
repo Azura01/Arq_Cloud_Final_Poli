@@ -50,7 +50,7 @@ jobs:
         run: sha256sum -c orders-api.zip.sha256
 
       - name: Credenciales AWS temporales (OIDC, sin secretos)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ inputs.apply && vars.AWS_DEPLOY_ROLE_ARN || vars.AWS_PLAN_ROLE_ARN }}
           role-session-name: gha-${{ inputs.environment }}-${{ github.run_id }}
